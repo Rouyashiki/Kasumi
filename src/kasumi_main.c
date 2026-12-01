@@ -49,6 +49,7 @@ static void __exit kasumi_lkm_exit(void)
 {
 	kasumi_bootstrap_exit();
 	kasumi_instance_exit();
+	kasumi_module_sysfs_exit();
 }
 
 module_init(kasumi_lkm_init);
