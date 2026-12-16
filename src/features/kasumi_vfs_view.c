@@ -49,7 +49,6 @@ static bool kasumi_xattr_ready;
 static bool kasumi_source_xattr_ready;
 static bool kasumi_statfs_ready;
 static struct workqueue_struct *kasumi_xattr_wq;
-static struct rw_semaphore *kasumi_statfs_namespace_lock;
 static int (*kasumi_view_statfs_orig)(const struct path *, struct kstatfs *);
 static ssize_t (*kasumi_view_listxattr_orig)(struct dentry *, char *, size_t);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 3, 0)
@@ -374,57 +373,24 @@ static KASUMI_NOCFI int kasumi_view_statfs(const struct path *path,
 					   struct kstatfs *buf)
 {
 	struct kasumi_view_guard guard;
-	struct kasumi_mount_view *view = NULL;
-	const struct kasumi_mount_record *record, *alias;
 	struct path projected = {};
 	struct kstatfs backing;
-	unsigned int attempt;
 	int ret;
 
 	kasumi_view_enter(&guard);
 	ret = kasumi_view_statfs_orig(path, buf);
 	if (ret || !kasumi_statfs_projection_active())
 		goto out;
-	for (attempt = 0; attempt < KASUMI_MOUNT_VIEW_ATTEMPTS; attempt++) {
-		if (fatal_signal_pending(current)) {
-			ret = -EINTR;
-			goto out;
-		}
-		ret = kasumi_mount_view_get_current(&view);
-		if (ret && ret != -EAGAIN)
-			goto out;
-		if (!ret) {
-			down_read(kasumi_statfs_namespace_lock);
-			if (kasumi_mount_view_current(view))
-				break;
-			up_read(kasumi_statfs_namespace_lock);
-			kasumi_mount_view_put(view);
-			view = NULL;
-		}
-		cond_resched();
-	}
-	if (!view) {
-		ret = -EAGAIN;
-		goto out;
-	}
-	record = kasumi_mount_view_find(view, real_mount(path->mnt)->mnt_id, false);
-	alias = kasumi_mount_view_representative(view, record);
-	if (alias && alias != record) {
-		projected.mnt = alias->mount;
-		projected.dentry = alias->mount->mnt_root;
-		path_get(&projected);
-	}
-	up_read(kasumi_statfs_namespace_lock);
-	if (projected.mnt) {
-		ret = kasumi_view_statfs_orig(&projected, &backing);
-		if (!ret) {
+	if (!kasumi_mount_view_project_statfs_current(
+		real_mount(path->mnt)->mnt_id, &projected) &&
+	    projected.mnt) {
+		if (!kasumi_view_statfs_orig(&projected, &backing)) {
 			*buf = backing;
 			atomic64_inc(&kasumi_hook_stats.statfs_spoofs);
 		}
 		path_put(&projected);
 	}
 out:
-	kasumi_mount_view_put(view);
 	kasumi_view_leave(&guard);
 	return ret;
 }
@@ -632,8 +598,6 @@ int kasumi_vfs_view_init(void)
 		(void *)kasumi_lookup_callable_quiet("security_inode_removexattr");
 	kasumi_view_statfs_orig =
 	    (void *)kasumi_lookup_callable_quiet("vfs_statfs");
-	kasumi_statfs_namespace_lock =
-		(void *)kasumi_lookup_name_quiet("namespace_sem");
 	WRITE_ONCE(kasumi_view_stopped, false);
 	if (kasumi_view_getxattr_orig && kasumi_view_listxattr_orig) {
 		ret = kasumi_view_register(&kasumi_view_get_probe,
@@ -663,8 +627,7 @@ int kasumi_vfs_view_init(void)
 		}
 		WRITE_ONCE(kasumi_source_xattr_ready, !ret);
 	}
-	if (kasumi_view_statfs_orig && kasumi_statfs_namespace_lock &&
-	    kasumi_mount_view_available()) {
+	if (kasumi_view_statfs_orig && kasumi_mount_view_available()) {
 		ret = kasumi_view_register(&kasumi_view_statfs_probe,
 					   "vfs_statfs");
 		kasumi_view_statfs_registered = !ret;

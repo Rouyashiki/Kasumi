@@ -7,8 +7,9 @@
 struct mnt_namespace;
 struct task_struct;
 struct kasumi_mount_view;
+struct kstat;
 
-#define KASUMI_MOUNT_VIEW_ATTEMPTS 3
+#define KASUMI_MOUNT_VIEW_ATTEMPTS 4
 
 #define KASUMI_MOUNT_CAP_INFO (1ULL << 0)
 #define KASUMI_MOUNT_CAP_MOUNTS (1ULL << 1)
@@ -45,6 +46,7 @@ int kasumi_mount_view_get_task(struct task_struct *task,
 void kasumi_mount_view_get_ref(struct kasumi_mount_view *view);
 /* Caller must be in sleepable context. */
 void kasumi_mount_view_put(struct kasumi_mount_view *view);
+void kasumi_mount_view_invalidate(struct kasumi_mount_view *view);
 u32 kasumi_mount_view_count(const struct kasumi_mount_view *view);
 const struct kasumi_mount_record *
 kasumi_mount_view_at(const struct kasumi_mount_view *view, u32 index);
@@ -70,5 +72,8 @@ u64 kasumi_mount_view_required_capabilities(void);
 void kasumi_mount_view_publish_capabilities(u64 set, u64 clear);
 bool kasumi_mount_projection_active(void);
 bool kasumi_mount_projection_available(void);
+int kasumi_mount_view_project_stat_current(struct kstat *stat);
+int kasumi_mount_view_project_statfs_current(u64 mnt_id,
+					     struct path *projected);
 
 #endif

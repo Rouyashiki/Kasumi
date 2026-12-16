@@ -120,6 +120,7 @@ static KASUMI_NOCFI int kasumi_seq_show(struct seq_file *seq, void *item);
 /* seq_file consumes -EAGAIN inside traverse(), before our sleepable wrapper
  * can resize scratch or replace a stale mount snapshot. */
 #define KASUMI_SEQ_RETRY (-ENOBUFS)
+#define KASUMI_SEQ_VIEW_ATTEMPTS 6
 
 static bool kasumi_seq_guarded(const struct kprobe *probe)
 {
@@ -499,7 +500,7 @@ static int kasumi_seq_begin(struct kasumi_seq_state *state, unsigned int *attemp
 	if (!state->attached)
 		return 0;
 	state->refresh_needed = false;
-	while (*attempt < KASUMI_MOUNT_VIEW_ATTEMPTS) {
+	while (*attempt < KASUMI_SEQ_VIEW_ATTEMPTS) {
 		if (fatal_signal_pending(current))
 			return -EINTR;
 		(*attempt)++;
@@ -531,6 +532,11 @@ static int kasumi_seq_begin(struct kasumi_seq_state *state, unsigned int *attemp
 				struct proc_mounts *mounts = state->seq->private;
 
 				ret = kasumi_mount_view_get(mounts->ns, &mounts->root, &mount_view);
+				if (ret == -ENOENT) {
+					mount_hide = false;
+					normalize_groups = false;
+					ret = 0;
+				}
 			}
 			if (ret && ret != -EAGAIN)
 				return ret;
@@ -581,6 +587,23 @@ static void kasumi_seq_end(struct kasumi_seq_state *state)
 	state->mount_view = NULL;
 }
 
+static void kasumi_seq_fallback_prepare(struct kasumi_seq_state *state)
+{
+	kasumi_seq_end(state);
+	state->mount_hide = false;
+	state->normalize_groups = false;
+	state->fdinfo_projection = false;
+	state->refresh_needed = false;
+	state->generation = U64_MAX;
+	state->config_generation = U64_MAX;
+	mutex_lock(&state->seq->lock);
+	state->seq->read_pos = -1;
+	state->seq->index = 0;
+	state->seq->count = 0;
+	state->seq->from = 0;
+	mutex_unlock(&state->seq->lock);
+}
+
 static int kasumi_seq_retry(struct kasumi_seq_state *state, unsigned int *attempt)
 {
 	if (fatal_signal_pending(current))
@@ -589,6 +612,7 @@ static int kasumi_seq_retry(struct kasumi_seq_state *state, unsigned int *attemp
 		return kasumi_seq_scratch_grow(state, state->scratch_needed);
 	if (!state->refresh_needed)
 		return -EAGAIN;
+	kasumi_mount_view_invalidate(state->mount_view);
 	kasumi_seq_end(state);
 	return kasumi_seq_begin(state, attempt);
 }
@@ -600,6 +624,7 @@ static KASUMI_NOCFI ssize_t kasumi_seq_read(struct kiocb *iocb,
 	struct kasumi_seq_state *state;
 	ssize_t ret;
 	unsigned int attempt = 0;
+	loff_t start_pos;
 
 	kasumi_seq_guard_enter(&guard, &kasumi_seq_read_probe);
 	state = kasumi_seq_attach(iocb->ki_filp);
@@ -610,6 +635,7 @@ static KASUMI_NOCFI ssize_t kasumi_seq_read(struct kiocb *iocb,
 		goto done;
 	}
 	mutex_lock(&state->operation_lock);
+	start_pos = iocb->ki_pos;
 	ret = kasumi_seq_begin(state, &attempt);
 	while (!ret) {
 		loff_t position = iocb->ki_pos;
@@ -618,6 +644,16 @@ static KASUMI_NOCFI ssize_t kasumi_seq_read(struct kiocb *iocb,
 		if (ret != KASUMI_SEQ_RETRY || iocb->ki_pos != position)
 			break;
 		ret = kasumi_seq_retry(state, &attempt);
+	}
+	if (ret == -EAGAIN || ret == KASUMI_SEQ_RETRY) {
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+		} else if (iocb->ki_pos == start_pos) {
+			kasumi_seq_fallback_prepare(state);
+			ret = kasumi_seq_read_original(iocb, iter);
+		} else {
+			ret = (ssize_t)(iocb->ki_pos - start_pos);
+		}
 	}
 	kasumi_seq_end(state);
 	mutex_unlock(&state->operation_lock);
@@ -634,6 +670,7 @@ static KASUMI_NOCFI loff_t kasumi_seq_seek(struct file *file, loff_t offset,
 	struct kasumi_seq_state *state;
 	loff_t ret;
 	unsigned int attempt = 0;
+	loff_t start_pos;
 
 	kasumi_seq_guard_enter(&guard, &kasumi_seq_seek_probe);
 	state = kasumi_seq_attach(file);
@@ -644,6 +681,7 @@ static KASUMI_NOCFI loff_t kasumi_seq_seek(struct file *file, loff_t offset,
 		goto done;
 	}
 	mutex_lock(&state->operation_lock);
+	start_pos = file->f_pos;
 	ret = kasumi_seq_begin(state, &attempt);
 	while (!ret) {
 		loff_t position = file->f_pos;
@@ -653,6 +691,15 @@ static KASUMI_NOCFI loff_t kasumi_seq_seek(struct file *file, loff_t offset,
 			break;
 		file->f_pos = position;
 		ret = kasumi_seq_retry(state, &attempt);
+	}
+	if (ret == -EAGAIN || ret == KASUMI_SEQ_RETRY) {
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+		} else {
+			file->f_pos = start_pos;
+			kasumi_seq_fallback_prepare(state);
+			ret = kasumi_seq_seek_original(file, offset, whence);
+		}
 	}
 	kasumi_seq_end(state);
 	mutex_unlock(&state->operation_lock);
