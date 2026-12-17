@@ -31,9 +31,8 @@
 #define KASUMI_KP_SCAN_CHUNK PAGE_SIZE
 #define KASUMI_KP_SCAN_OVERLAP KASUMI_KP_SYMBOL_SIZE
 #define KASUMI_KP_MAX_SYMBOL_WALK 256
-#define KASUMI_KP_MAX_SCAN_RANGE (512UL * 1024 * 1024)
 #define KASUMI_KP_MAX_VMAP_RANGE (64UL * 1024 * 1024)
-#define KASUMI_KP_MAX_VMAP_AREAS 4096
+#define KASUMI_KP_MAX_VMAP_AREAS 512
 #define KASUMI_KP_VM_FLAGS 0x44UL
 #define KASUMI_KP_SU_NAME "su_get_path"
 #define KASUMI_KP_RETRY_MAX (60UL * HZ)
@@ -53,7 +52,6 @@ struct kasumi_kp_vmap_area {
 		unsigned long subtree_max_size;
 		struct vm_struct *vm;
 	};
-	unsigned long flags;
 };
 
 struct kasumi_kp_vmap_pool {
@@ -287,149 +285,136 @@ static bool kasumi_kp_scan_chunk(unsigned long base, const char *buf,
 	return false;
 }
 
-static bool kasumi_kp_scan_range(unsigned long start, unsigned long end,
-				 const char *tag, char *buf)
-{
-	unsigned long p;
-
-	if (!kasumi_valid_kernel_addr(start) || !kasumi_valid_kernel_addr(end) ||
-	    end <= start || end - start > KASUMI_KP_MAX_SCAN_RANGE) {
-		pr_warn("Kasumi: skip KP %s scan, bad range [%lx, %lx)\n",
-			tag, start, end);
-		return false;
-	}
-
-	for (p = start; p < end; p += KASUMI_KP_SCAN_CHUNK) {
-		size_t len = min_t(unsigned long,
-				   KASUMI_KP_SCAN_CHUNK + KASUMI_KP_SCAN_OVERLAP,
-				   end - p);
-
-		if (!kasumi_kernel_read_nofault(buf, p, len))
-			continue;
-		if (kasumi_kp_scan_chunk(p, buf, len)) {
-			pr_info("Kasumi: APatch KP symbol table found in %s range [%lx, %lx)\n",
-				tag, start, end);
-			return true;
-		}
-	}
-
-	return false;
-}
-
-static bool kasumi_kp_scan_kernel_image(char *buf)
-{
-	unsigned long start = kasumi_lookup_callable_quiet("_text");
-	unsigned long end = kasumi_lookup_callable_quiet("_end");
-
-	if (!kasumi_valid_kernel_addr(start))
-		start = kasumi_lookup_callable_quiet("_stext");
-
-	if (kasumi_kp_scan_range(start, end, "kernel image", buf))
-		return true;
-
-	return false;
-}
-
-static bool kasumi_kp_scan_vmap_list(unsigned long head_addr, const char *tag,
-				     char *buf)
-{
-	struct kasumi_kp_vmap_area va;
-	struct list_head head;
+struct kasumi_kp_vmap_cursor {
+	unsigned long head;
 	unsigned long pos;
-	int count = 0;
+};
 
-	if (!kasumi_valid_kernel_addr(head_addr) ||
-	    !kasumi_kernel_read_nofault(&head, head_addr, sizeof(head)))
-		return false;
+struct kasumi_kp_scan {
+	char buf[KASUMI_KP_SCAN_CHUNK + KASUMI_KP_SCAN_OVERLAP];
+	struct kasumi_kp_vmap_cursor cursors[];
+};
 
-	pos = (unsigned long)head.next;
-	while (kasumi_valid_kernel_addr(pos) && pos != head_addr &&
-	       count++ < KASUMI_KP_MAX_VMAP_AREAS) {
-		unsigned long va_addr =
-			pos - offsetof(struct kasumi_kp_vmap_area, list);
-		struct vm_struct vm;
-		unsigned long size;
-
-		if (!kasumi_kernel_read_nofault(&va, va_addr, sizeof(va)))
-			break;
-
-		if (kasumi_valid_kernel_addr(va.va_start) &&
-		    kasumi_valid_kernel_addr(va.va_end) &&
-		    va.va_end > va.va_start) {
-			size = va.va_end - va.va_start;
-			if (size >= KASUMI_KP_SYMBOL_SIZE &&
-			    size <= KASUMI_KP_MAX_VMAP_RANGE &&
-			    kasumi_valid_kernel_addr((unsigned long)va.vm) &&
-			    kasumi_kernel_read_nofault(&vm, (unsigned long)va.vm,
-						       sizeof(vm)) &&
-			    (unsigned long)vm.addr == va.va_start &&
-			    vm.size == size &&
-			    vm.flags == KASUMI_KP_VM_FLAGS) {
-				pr_info("Kasumi: scanning APatch-like vmap [%lx, %lx) caller=%px\n",
-					va.va_start, va.va_end, vm.caller);
-				if (kasumi_kp_scan_range(va.va_start, va.va_end, tag, buf))
-					return true;
-			}
-		}
-
-		pos = (unsigned long)va.list.next;
-	}
-
-	return false;
-}
-
-static bool kasumi_kp_scan_vmap_nodes(char *buf)
+static bool kasumi_kp_scan_vmap_area(const struct kasumi_kp_vmap_area *va,
+				      char *buf)
 {
-	unsigned long nodes_sym = kasumi_lookup_callable_quiet("vmap_nodes");
-	unsigned long nr_sym = kasumi_lookup_callable_quiet("nr_vmap_nodes");
-	struct kasumi_kp_vmap_node *nodes;
-	unsigned int nr;
-	unsigned int i;
+	struct vm_struct vm;
+	unsigned long size;
+	unsigned long off;
 
-	if (!kasumi_valid_kernel_addr(nodes_sym) ||
-	    !kasumi_valid_kernel_addr(nr_sym) ||
-	    !kasumi_kernel_read_nofault(&nodes, nodes_sym, sizeof(nodes)) ||
-	    !kasumi_kernel_read_nofault(&nr, nr_sym, sizeof(nr)) ||
-	    !kasumi_valid_kernel_addr((unsigned long)nodes) ||
-	    nr == 0 || nr > 1024)
+	if (!kasumi_valid_kernel_addr(va->va_start) ||
+	    !kasumi_valid_kernel_addr(va->va_end) || va->va_end <= va->va_start)
 		return false;
 
-	for (i = 0; i < nr; i++) {
-		unsigned long head_addr =
-			(unsigned long)&nodes[i].busy.head;
+	size = va->va_end - va->va_start;
+	if (size < KASUMI_KP_SYMBOL_SIZE || size > KASUMI_KP_MAX_VMAP_RANGE ||
+	    !kasumi_valid_kernel_addr((unsigned long)va->vm) ||
+	    !kasumi_kernel_read_nofault(&vm, (unsigned long)va->vm, sizeof(vm)) ||
+	    (unsigned long)vm.addr != va->va_start || vm.size != size ||
+	    vm.flags != KASUMI_KP_VM_FLAGS)
+		return false;
 
-		if (kasumi_kp_scan_vmap_list(head_addr, "vmalloc", buf))
+	for (off = 0; off < size; off += KASUMI_KP_SCAN_CHUNK) {
+		unsigned long pos = va->va_start + off;
+		size_t len = min_t(unsigned long, size - off,
+				   KASUMI_KP_SCAN_CHUNK + KASUMI_KP_SCAN_OVERLAP);
+
+		if (kasumi_kernel_read_nofault(buf, pos, len) &&
+		    kasumi_kp_scan_chunk(pos, buf, len))
 			return true;
 	}
-
 	return false;
 }
 
-static bool kasumi_kp_scan_legacy_vmap_list(char *buf)
+/*
+ * KP registers a high mapping. Walk the address-sorted busy lists from
+ * their tails, one area per node per round, sharing one probe budget.
+ */
+static bool kasumi_kp_scan_vmap_lists(unsigned long first_head, unsigned int nr,
+				     unsigned int *remaining)
 {
-	unsigned long head_addr = kasumi_lookup_callable_quiet("vmap_area_list");
+	struct kasumi_kp_scan *scan;
+	bool first = true;
+	bool found = false;
 
-	if (!kasumi_valid_kernel_addr(head_addr))
+	scan = kmalloc(struct_size(scan, cursors, nr), GFP_KERNEL);
+	if (!scan)
 		return false;
 
-	return kasumi_kp_scan_vmap_list(head_addr, "vmalloc", buf);
+	while (nr && *remaining) {
+		unsigned int active = 0;
+		unsigned int i;
+
+		for (i = 0; i < nr && *remaining; i++) {
+			struct kasumi_kp_vmap_cursor cursor;
+			struct kasumi_kp_vmap_area va;
+			unsigned long addr;
+
+			if (first) {
+				struct list_head head;
+
+				cursor.head = first_head +
+					i * sizeof(struct kasumi_kp_vmap_node);
+				if (!kasumi_valid_kernel_addr(cursor.head) ||
+				    !kasumi_kernel_read_nofault(&head, cursor.head,
+								sizeof(head)))
+					continue;
+				cursor.pos = (unsigned long)head.prev;
+			} else {
+				cursor = scan->cursors[i];
+			}
+			if (cursor.pos == cursor.head ||
+			    !kasumi_valid_kernel_addr(cursor.pos))
+				continue;
+
+			(*remaining)--;
+			addr = cursor.pos - offsetof(struct kasumi_kp_vmap_area, list);
+			if (!kasumi_kernel_read_nofault(&va, addr, sizeof(va)))
+				continue;
+			if (kasumi_kp_scan_vmap_area(&va, scan->buf)) {
+				found = true;
+				goto out;
+			}
+
+			cursor.pos = (unsigned long)va.list.prev;
+			scan->cursors[active++] = cursor;
+		}
+		first = false;
+		nr = active;
+	}
+out:
+	kfree(scan);
+	return found;
 }
 
 static bool kasumi_kp_scan_symbols(void)
 {
-	char *buf;
-	bool found;
+	unsigned long nodes_sym = kasumi_lookup_callable_quiet("vmap_nodes");
+	unsigned long nr_sym = kasumi_lookup_callable_quiet("nr_vmap_nodes");
+	struct kasumi_kp_vmap_node *nodes;
+	unsigned int remaining = KASUMI_KP_MAX_VMAP_AREAS;
+	unsigned int nr;
+	unsigned long head;
 
-	buf = kmalloc(KASUMI_KP_SCAN_CHUNK + KASUMI_KP_SCAN_OVERLAP, GFP_KERNEL);
-	if (!buf)
-		return false;
-	found = kasumi_kp_scan_kernel_image(buf) ||
-		kasumi_kp_scan_vmap_nodes(buf) ||
-		kasumi_kp_scan_legacy_vmap_list(buf);
-	kfree(buf);
-	if (!found)
-		pr_info("Kasumi: APatch KP symbol table not found in scanned memory\n");
-	return found;
+	if (kasumi_valid_kernel_addr(nodes_sym) && kasumi_valid_kernel_addr(nr_sym) &&
+	    kasumi_kernel_read_nofault(&nodes, nodes_sym, sizeof(nodes)) &&
+	    kasumi_kernel_read_nofault(&nr, nr_sym, sizeof(nr)) &&
+	    kasumi_valid_kernel_addr((unsigned long)nodes) && nr && nr <= 1024) {
+		head = (unsigned long)&nodes[0].busy.head;
+		if (kasumi_kp_scan_vmap_lists(head, nr, &remaining))
+			return true;
+	}
+
+	if (remaining) {
+		head = kasumi_lookup_callable_quiet("vmap_area_list");
+		if (kasumi_valid_kernel_addr(head) &&
+		    kasumi_kp_scan_vmap_lists(head, 1, &remaining))
+			return true;
+	}
+
+	pr_info("Kasumi: APatch KP symbol table not found after checking %u vmalloc areas\n",
+		KASUMI_KP_MAX_VMAP_AREAS - remaining);
+	return false;
 }
 
 static bool kasumi_apatch_detect_locked(bool refresh)
