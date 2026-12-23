@@ -87,6 +87,7 @@ loff_t kasumi_dir_view_llseek(struct file *file, struct file *native,
 			      const struct file_operations *operations,
 			      loff_t offset, int whence);
 void kasumi_dir_view_release(struct file *file);
+bool kasumi_dir_has_state(const struct file *file);
 bool kasumi_dir_visible_pos(const struct file *file, loff_t *position);
 void kasumi_dir_native_enter(struct file *file,
 			     struct kasumi_dir_native_guard *guard);

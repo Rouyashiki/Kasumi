@@ -569,6 +569,21 @@ static loff_t KASUMI_NOCFI kasumi_shadow_llseek(struct file *file, loff_t offset
 
 	if (kasumi_vnode_is_ours(file_inode(file)))
 		return original->llseek ? original->llseek(file, offset, whence) : -ESPIPE;
+	if (!kasumi_dir_has_state(file)) {
+		bool has_inject = false, has_hide = false;
+
+		if ((whence == SEEK_CUR || whence == SEEK_SET) && !offset)
+			return original->llseek ?
+				original->llseek(file, offset, whence) :
+				-ESPIPE;
+		if (!kasumi_vfs_internal_current())
+			kasumi_dirhijack_dir_actions(file_inode(file),
+						     &has_inject, &has_hide);
+		if (!has_inject)
+			return original->llseek ?
+				original->llseek(file, offset, whence) :
+				-ESPIPE;
+	}
 	return kasumi_dir_view_llseek(file, file, original,
 				      offset, whence);
 }
@@ -699,6 +714,27 @@ kasumi_fop_installed_table(const struct kasumi_fop_meta *m)
 		&template->shadow_fop;
 }
 
+struct kasumi_fop_hide_ctx {
+	struct dir_context ctx;
+	struct dir_context *output;
+	struct inode *parent;
+};
+
+static KASUMI_NOCFI KASUMI_FILLDIR_RET_TYPE
+kasumi_fop_hide_actor(struct dir_context *ctx, const char *name, int len,
+		      loff_t offset, u64 ino, unsigned int type)
+{
+	struct kasumi_fop_hide_ctx *hctx =
+		container_of(ctx, struct kasumi_fop_hide_ctx, ctx);
+
+	if (!(len == 1 && name[0] == '.') &&
+	    !(len == 2 && name[0] == '.' && name[1] == '.') &&
+	    kasumi_dirhijack_hidden(hctx->parent, name, len))
+		return KASUMI_FILLDIR_CONTINUE;
+	hctx->output->pos = hctx->ctx.pos;
+	return hctx->output->actor(hctx->output, name, len, offset, ino, type);
+}
+
 static int KASUMI_NOCFI kasumi_fop_iterate(struct file *file,
 					   struct dir_context *ctx, bool shared)
 {
@@ -738,6 +774,31 @@ static int KASUMI_NOCFI kasumi_fop_iterate(struct file *file,
 		return iterate(file, ctx);
 
 	atomic64_inc(&kasumi_hook_stats.iterate_fop_entries);
+	if (!kasumi_dir_has_state(file)) {
+		bool has_inject = false, has_hide = false;
+
+		kasumi_dirhijack_dir_actions(file_inode(file), &has_inject,
+					     &has_hide);
+		if (!has_inject && !has_hide) {
+			ret = iterate(file, ctx);
+			file->f_pos = ctx->pos;
+			return ret;
+		}
+		if (!has_inject) {
+			struct kasumi_fop_hide_ctx hide_ctx = {
+				.ctx.actor = kasumi_fop_hide_actor,
+				.ctx.pos = ctx->pos,
+				.output = ctx,
+				.parent = file_inode(file),
+			};
+
+			ret = iterate(file, &hide_ctx.ctx);
+			ctx->pos = hide_ctx.ctx.pos;
+			file->f_pos = ctx->pos;
+			return ret;
+		}
+	}
+
 	srcu_idx = srcu_read_lock(&kasumi_fop_client_srcu);
 	rcu_read_lock();
 	m = kasumi_fop_lookup_rcu(file_inode(file));

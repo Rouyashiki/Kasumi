@@ -1329,12 +1329,6 @@ static int kasumi_apply_path_rule_owned(unsigned int cmd, char *src,
 				if (!mat_src || !mat_tgt)
 					ret = -ENOMEM;
 				if (!ret)
-					ret = kasumi_add_inject_rule(
-						kstrdup(me->src, GFP_KERNEL));
-				if (!ret && me->resolved_src)
-					ret = kasumi_add_inject_rule(
-						kstrdup(me->resolved_src, GFP_KERNEL));
-				if (!ret)
 					ret = kasumi_materialize_merge(
 						mat_src, mat_tgt, 0, flags);
 			}
@@ -1490,17 +1484,29 @@ add_rule_done:
 	case KSM_IOC_DEL_RULE: {
 		struct kasumi_merge_entry *merge;
 		struct inode *del_inode = NULL;
+		char *raw_src = NULL;
 
+		if (src) {
+			raw_src = kstrdup(src, GFP_KERNEL);
+			if (!raw_src) {
+				ret = -ENOMEM;
+				break;
+			}
+		}
 		ret = kasumi_resolve_delete_path(&src, &del_inode);
-		if (ret)
+		if (ret) {
+			kfree(raw_src);
 			break;
+		}
 		ret = kasumi_control_unbind(src);
 		if (ret == -ENOENT)
 			ret = 0;
 		if (del_inode)
 			iput(del_inode);
-		if (ret)
+		if (ret) {
+			kfree(raw_src);
 			break;
+		}
 		hash = full_name_hash(NULL, src, strlen(src));
 		mutex_lock(&kasumi_config_mutex);
 		hlist_for_each_entry(entry,
@@ -1515,19 +1521,48 @@ add_rule_done:
 			    hide_entry->path_hash == hash && !strcmp(hide_entry->path, src))
 				kasumi_batch_expire(&hide_entry->life, KASUMI_BATCH_HIDE);
 		}
-		hlist_for_each_entry(inject_entry,
-			&kasumi_inject_dirs[hash_min(hash, KASUMI_HASH_BITS)], node) {
-			if (kasumi_rule_visible(&inject_entry->life, generation) &&
-			    !strcmp(inject_entry->dir, src))
-				kasumi_batch_expire(&inject_entry->life, KASUMI_BATCH_INJECT);
+		if (!kasumi_rule_directory_has_injects(src, generation)) {
+			hlist_for_each_entry(inject_entry,
+				&kasumi_inject_dirs[hash_min(hash, KASUMI_HASH_BITS)], node) {
+				if (kasumi_rule_visible(&inject_entry->life, generation) &&
+				    !strcmp(inject_entry->dir, src))
+					kasumi_batch_expire(&inject_entry->life, KASUMI_BATCH_INJECT);
+			}
 		}
-		hlist_for_each_entry(merge,
-			&kasumi_merge_dirs[hash_min(hash, KASUMI_HASH_BITS)], node) {
-			if (kasumi_rule_visible(&merge->life, generation) &&
-			    !strcmp(merge->src, src))
+		{
+			int mbkt;
+
+			hash_for_each(kasumi_merge_dirs, mbkt, merge, node) {
+				if (!kasumi_rule_visible(&merge->life, generation))
+					continue;
+				if (strcmp(merge->src, src) &&
+				    (!merge->resolved_src ||
+				     strcmp(merge->resolved_src, src)))
+					continue;
 				kasumi_batch_expire(&merge->life, KASUMI_BATCH_MERGE);
+				if (strcmp(merge->src, src) &&
+				    !kasumi_rule_directory_has_injects(merge->src,
+								       generation)) {
+					u32 mhash = full_name_hash(NULL, merge->src,
+								   strlen(merge->src));
+
+					hlist_for_each_entry(inject_entry,
+						&kasumi_inject_dirs[hash_min(mhash, KASUMI_HASH_BITS)],
+						node) {
+						if (kasumi_rule_visible(&inject_entry->life,
+									generation) &&
+						    !strcmp(inject_entry->dir, merge->src))
+							kasumi_batch_expire(&inject_entry->life,
+									    KASUMI_BATCH_INJECT);
+					}
+				}
+			}
 		}
 		mutex_unlock(&kasumi_config_mutex);
+		kasumi_prune_inject_parent(src);
+		if (raw_src && strcmp(raw_src, src))
+			kasumi_prune_inject_parent(raw_src);
+		kfree(raw_src);
 		break;
 	}
 

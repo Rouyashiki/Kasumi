@@ -113,6 +113,8 @@ int kasumi_dirhijack_child_visible(struct inode *parent, const char *name,
 				   int len);
 
 bool kasumi_dirhijack_hidden(struct inode *parent, const char *name, int len);
+void kasumi_dirhijack_dir_actions(struct inode *parent, bool *inject_out,
+				  bool *hide_out);
 int kasumi_dirhijack_collect(struct file *file, struct list_head *entries,
 			     u64 *generation, void *data);
 

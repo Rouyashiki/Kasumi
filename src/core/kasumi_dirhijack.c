@@ -2719,6 +2719,75 @@ out:
 	return ret;
 }
 
+void kasumi_dirhijack_dir_actions(struct inode *parent, bool *inject_out,
+				  bool *hide_out)
+{
+	struct kasumi_dh_iop *meta;
+	struct kasumi_dh_child *child;
+	u64 generation;
+	bool active, view, storage_managed, hide_normal, hide_bypass;
+	bool has_inject = false, has_hide = false;
+	int index;
+
+	*inject_out = false;
+	*hide_out = false;
+	if (!parent || !kasumi_dirhijack_enabled() ||
+	    kasumi_vfs_internal_current())
+		return;
+
+	storage_managed = kasumi_hide_storage_parent(parent);
+	index = srcu_read_lock(&kasumi_dh_srcu);
+	rcu_read_lock();
+	meta = kasumi_dh_iop_of(parent);
+	if (!meta || !meta->dir || READ_ONCE(meta->dir->retiring))
+		goto out;
+	do {
+		generation = kasumi_rules_generation();
+		active = kasumi_rule_scope_active();
+		view = kasumi_policy_current_is_view_target();
+		hide_normal = kasumi_hide_scope_allowed(storage_managed, 0);
+		hide_bypass = kasumi_hide_scope_allowed(storage_managed,
+							KSM_RULE_BYPASS_POLICY);
+	} while (generation != kasumi_rules_generation());
+
+	hlist_for_each_entry_rcu(child, &meta->dir->children, node) {
+		u32 flags;
+		bool is_hide, bypass_hide, hidden_now;
+
+		if (!kasumi_dh_child_visible_at(child, generation))
+			continue;
+		is_hide = child->hide || READ_ONCE(child->hide_users);
+		bypass_hide = (child->legacy && child->hide &&
+			       (child->flags & KASUMI_VNODE_F_BYPASS)) ||
+			      READ_ONCE(child->bypass_hide_users);
+		hidden_now = is_hide &&
+			     (bypass_hide ? hide_bypass : hide_normal);
+		if (hidden_now) {
+			has_hide = true;
+			continue;
+		}
+		if (!active || !child->legacy || child->hide)
+			continue;
+		if (child->flags & KASUMI_VNODE_F_VIRTUAL_DIR) {
+			if (!kasumi_rule_vpath_flags(child->vpath, generation,
+						     &flags))
+				continue;
+		} else {
+			flags = (child->flags & KASUMI_VNODE_F_BYPASS) ?
+				KSM_RULE_BYPASS_POLICY : 0;
+		}
+		if (view || (flags & KSM_RULE_BYPASS_POLICY)) {
+			has_inject = true;
+			break;
+		}
+	}
+out:
+	rcu_read_unlock();
+	srcu_read_unlock(&kasumi_dh_srcu, index);
+	*inject_out = has_inject;
+	*hide_out = has_hide;
+}
+
 int kasumi_dirhijack_collect(struct file *file, struct list_head *entries,
 			     u64 *generation, void *data)
 {

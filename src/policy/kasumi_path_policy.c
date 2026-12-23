@@ -2559,13 +2559,6 @@ bool kasumi_rule_directory_has_injects(const char *path, u64 generation)
 			break;
 		}
 	}
-	for (index = kasumi_rule_exact_first(path, length);
-	     !found && index && !strcmp(index->path, path);
-	     index = kasumi_rule_prefix_next(index)) {
-		if (index->life->batch_store == KASUMI_BATCH_MERGE &&
-		    kasumi_rule_visible(index->life, generation))
-			found = true;
-	}
 	read_unlock(&kasumi_rule_prefix_lock);
 	rcu_read_unlock();
 	return found;

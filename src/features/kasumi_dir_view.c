@@ -232,6 +232,7 @@ static void kasumi_dir_state_reset(struct kasumi_dir_state *state)
 	hash_init(state->names);
 	state->next_entry = NULL;
 	state->pending = NULL;
+	state->next_cookie = 1;
 	state->prepared = false;
 	state->native_phase = true;
 	state->seek_end = false;
@@ -251,6 +252,16 @@ void kasumi_dir_view_release(struct file *file)
 		kasumi_dir_state_reset(state);
 		kfree(state);
 	}
+}
+
+bool kasumi_dir_has_state(const struct file *file)
+{
+	bool present;
+
+	spin_lock(&kasumi_dir_states_lock);
+	present = kasumi_dir_state_locked(file) != NULL;
+	spin_unlock(&kasumi_dir_states_lock);
+	return present;
 }
 
 bool kasumi_dir_visible_pos(const struct file *file, loff_t *position)
@@ -795,6 +806,15 @@ loff_t KASUMI_NOCFI kasumi_dir_view_llseek(
 	if (whence != SEEK_SET) {
 		if (!native) {
 			ret = -EINVAL;
+			goto out;
+		}
+		if (whence == SEEK_END && !offset && state->seek_end) {
+			native->f_pos = state->native_pos;
+			ret = operations->llseek(native, 0, SEEK_END);
+			if (ret >= 0) {
+				state->native_pos = ret;
+				ret = state->visible_pos;
+			}
 			goto out;
 		}
 		ret = kasumi_dir_cookie_new(state, &cookie);

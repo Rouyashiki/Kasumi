@@ -605,7 +605,7 @@ static KASUMI_NOCFI int kasumi_add_path_entry(const char *src, const char *tgt,
 	kasumi_path_put(&source);
 	if (!ret)
 		ret = kasumi_forget_hide_rule(src, false);
-	return ret;
+	return ret ? ret : 1;
 fail:
 	kasumi_entry_release_source(entry);
 	kfree(entry->src);
@@ -636,7 +636,6 @@ static KASUMI_NOCFI int kasumi_register_nested_merge(const char *src_str,
 	struct dentry *tgt_dentry = NULL;
 	struct path mpath;
 	u32 hash;
-	bool created = false;
 	u64 generation = kasumi_batch_generation();
 	int ret = -ENOMEM;
 
@@ -694,7 +693,7 @@ static KASUMI_NOCFI int kasumi_register_nested_merge(const char *src_str,
 				&kasumi_merge_dirs[hash_min(hash, KASUMI_HASH_BITS)]);
 			resolved_src = NULL;
 			tgt_dentry = NULL;
-			created = true;
+			ret = 0;
 		} else {
 			kfree(me->src);
 			kfree(me->target);
@@ -702,13 +701,6 @@ static KASUMI_NOCFI int kasumi_register_nested_merge(const char *src_str,
 		}
 	}
 	mutex_unlock(&kasumi_config_mutex);
-
-	if (created) {
-		ret = kasumi_add_inject_rule(kstrdup(src_str, GFP_KERNEL));
-		if (!ret && me->resolved_src)
-			ret = kasumi_add_inject_rule(kstrdup(me->resolved_src,
-							      GFP_KERNEL));
-	}
 
 	kfree(resolved_src);
 	if (tgt_dentry)
@@ -723,13 +715,15 @@ struct kasumi_mat_ctx {
 	const char *target_dir;
 	int depth;
 	u32 rule_flags;
+	bool has_direct_inject;
 	int error;
 };
 
 static void KASUMI_NOCFI kasumi_materialize_child(struct kasumi_mat_ctx *mc,
 	const char *name, int namlen, unsigned int d_type)
 {
-	char *src_path, *tgt_path, *inj_dir;
+	char *src_path, *tgt_path;
+	int added = 0;
 
 
 	if (namlen <= 2 && name[0] == '.') {
@@ -798,8 +792,8 @@ static void KASUMI_NOCFI kasumi_materialize_child(struct kasumi_mat_ctx *mc,
 			kasumi_path_put(&vpath);
 		}
 		if (!visible_dir) {
-			mc->error = kasumi_add_path_entry(src_path, tgt_path,
-							  mc->rule_flags);
+			added = kasumi_add_path_entry(src_path, tgt_path,
+						      mc->rule_flags);
 		} else if (mc->depth < 8) {
 			mc->error = kasumi_register_nested_merge(src_path, tgt_path,
 							  mc->rule_flags);
@@ -810,14 +804,14 @@ static void KASUMI_NOCFI kasumi_materialize_child(struct kasumi_mat_ctx *mc,
 			mc->error = -ELOOP;
 		}
 	} else {
-		mc->error =
+		added =
 		    kasumi_add_path_entry(src_path, tgt_path, mc->rule_flags);
 	}
 
-	if (!mc->error) {
-		inj_dir = kstrdup(mc->src_prefix, GFP_KERNEL);
-		mc->error = kasumi_add_inject_rule(inj_dir);
-	}
+	if (added < 0)
+		mc->error = added;
+	else if (added > 0)
+		mc->has_direct_inject = true;
 
 out:
 	kfree(src_path);
@@ -906,6 +900,9 @@ KASUMI_NOCFI int kasumi_materialize_merge(const char *src_prefix,
 				break;
 			cond_resched();
 		}
+		if (!mctx.error && mctx.has_direct_inject)
+			mctx.error = kasumi_add_inject_rule(
+			    kstrdup(src_prefix, GFP_KERNEL));
 	}
 	kasumi_dir_entries_free(&mctx.entries);
 	return mctx.error ? mctx.error : ret;
