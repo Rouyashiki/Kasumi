@@ -36,17 +36,31 @@ Branch: {branch}
 def get_caption():
     commit_url = COMMIT_URL or RUN_URL or ""
     commit_message = (COMMIT_MESSAGE or "").strip() or "(no message)"
-    msg = MSG_TEMPLATE.format(
-        title=TITLE,
-        branch=BRANCH,
-        version=VERSION,
-        commit_message=commit_message,
-        commit_url=commit_url,
-        run_url=RUN_URL,
-    )
-    if len(msg) > 1024:
-        return commit_url
-    return msg
+    commit_message = commit_message.replace("```", "` ` `")
+
+    def render(msg_body):
+        return MSG_TEMPLATE.format(
+            title=TITLE,
+            branch=BRANCH,
+            version=VERSION,
+            commit_message=msg_body,
+            commit_url=commit_url,
+            run_url=RUN_URL,
+        )
+
+    msg = render(commit_message)
+    if len(msg) <= 1024:
+        return msg
+
+    overhead = len(render(""))
+    budget = 1024 - overhead - 3
+    if budget > 0:
+        trimmed = commit_message[:budget].rstrip() + "..."
+        msg = render(trimmed)
+        if len(msg) <= 1024:
+            return msg
+
+    return commit_url[:1024]
 
 
 def check_environ():
